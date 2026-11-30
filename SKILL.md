@@ -1,6 +1,6 @@
 ---
 name: github-gitflow-hotfix-skill
-description: Manage GitHub hotfix workflows for repositories that use Gitflow — prove Gitflow, create or validate a production-based hotfix branch (hotfix/KEY-n_desc with a Jira key in Jira-tracked repos), then commit, push, and open hotfix PRs back to production, development, and release branches. Use when the user asks for a Gitflow hotfix or hotfix PRs. Not for ordinary feature PRs (use pr-create) or repos that do not use Gitflow.
+description: Manage GitHub hotfixes in Gitflow repositories — prove Gitflow, create or validate a production-based hotfix branch (hotfix/KEY-n_desc in Jira-tracked repos), then commit, push, and open hotfix PRs to production, development, and release branches. Use when the user asks for a Gitflow hotfix or hotfix PRs. Not for ordinary feature PRs (use pr-create) or repos that do not use Gitflow.
 ---
 
 # Gitflow Hotfix
@@ -19,7 +19,7 @@ Git, attribution, and validation rules come from the `agent-policy` skill (`refe
 - Existing hotfix branches must be production-reachable and must not contain development-only history. If lineage is ambiguous or development-based, stop and ask the user.
 - Commit, push, and create PRs only while the current branch is the hotfix branch.
 - Worktrees and alternate checkouts follow `git-worktree-safety`.
-- Never force push, and never push directly to `main`, `master`, `develop`, or `release/*`, without explicit approval (`agent-policy` → `references/git.md`). A non-force push of the hotfix branch itself is a safe operation.
+- Never force push, and never push directly to `main`, `master`, `develop`, `release/*` or the resolved production, development or release branches, without explicit approval (`agent-policy` → `references/git.md`). A non-force push of the hotfix branch itself is a safe operation, made only after validation and the duck pass (step 6).
 - If repo-local instructions conflict with the mandatory hotfix branch pattern, stop and ask the user.
 
 ## Audit Helper
@@ -90,23 +90,19 @@ The helper does not fetch, create branches, check out branches, or edit files. I
      ```
      Replace `origin/main` with the proven production ref.
 
-4. Apply and validate the fix.
+4. Apply the fix.
    - Make the minimum hotfix changes on the hotfix branch.
    - Follow `agent-policy` → `references/coding-standards.md`.
-   - Run applicable validation per `agent-policy` → `references/validation.md`, preferring Makefile targets. If validation tooling is absent, report that explicitly.
+   - Validation runs in step 6, through `pr-create`.
 
-5. Commit and push.
+5. Commit.
    - Reconfirm the current branch:
      ```bash
      git branch --show-current
      ```
    - If it is not the expected hotfix branch, stop.
    - Commit with the `git-commit` skill. It handles identity, the branch gate, hooks, and the `Co-Authored-By:` trailer.
-   - Push the hotfix branch without force. This is a safe operation and needs no confirmation:
-     ```bash
-     git push -u origin <hotfix-branch>
-     ```
-   - Never push to production, development, or release branches directly without explicit approval.
+   - Do not push yet: the first `pr-create` run pushes the branch after validation, the pre-PR review and the duck pass.
 
 6. Create pull requests.
    - Ask the user to list release branches, or confirm that there are none.
@@ -114,30 +110,21 @@ The helper does not fetch, create branches, check out branches, or edit files. I
      - production, such as `main` or `master`
      - development, such as `develop`
      - each user-specified release branch
-   - Create each PR through the `pr-create` skill with an explicit base, one per target. It enforces the repository's PR template (wherever GitHub finds it), runs validation, and adds the attribution footer from `agent-policy` → `references/attribution.md` and the Jira comment.
-   - If `pr-create` is unavailable, write the filled body non-interactively (never open `$EDITOR`), end it with the attribution footer, and use explicit bases and heads:
+   - Create each PR through the `pr-create` skill with the target as an explicit base, one per target, production first. It validates, runs the pre-PR review, pushes the hotfix branch, enforces the repository's PR template (wherever GitHub finds it), adds the attribution footer, and runs `steves-rubber-duck` on each PR body before pushing or creating it (its step 4.5).
+   - Avoid repeating work across targets: a later `pr-create` run may reuse an earlier run's result only where its inputs are identical (same head SHA, and for base-dependent checks such as CI gate scoping, the pre-PR review, `helm-enforce` and `cloudsec-discovery-changelog-release`, the same base content). Rerun anything whose inputs differ, and say in each PR body which results were reused.
+   - Tell `pr-create` that this workflow owns the Jira update. After the PRs open, or when a target fails, add one comment through `jira-access` listing every PR URL with its target branch and any blocked target, with the attribution footer and a `steves-rubber-duck` pass before posting. A later merge-forward PR gets a follow-up comment.
+   - If `pr-create` is unavailable, run validation per `agent-policy` → `references/validation.md` and stop on failure, write the filled body non-interactively (never open `$EDITOR`), end it with the attribution footer, invoke `steves-rubber-duck` on it, then push the hotfix branch without force and create each PR with the resolved branch names:
      ```bash
-     gh pr create --base main --head <hotfix-branch> --title "<title>" --body-file <body-file>
-     gh pr create --base develop --head <hotfix-branch> --title "<title>" --body-file <body-file>
-     gh pr create --base release/<name> --head <hotfix-branch> --title "<title>" --body-file <body-file>
+     git push -u origin <hotfix-branch>
+     gh pr create --base <production> --head <hotfix-branch> --title "<title>" --body-file <body-file>
+     gh pr create --base <development> --head <hotfix-branch> --title "<title>" --body-file <body-file>
+     gh pr create --base <release-branch> --head <hotfix-branch> --title "<title>" --body-file <body-file>
      ```
    - If the direct development PR conflicts, keep the production PR as the source of truth. After the production PR merges, create a separate merge-forward branch from development (named per `agent-policy` → `references/git.md`) that merges production back into development, then open that PR to development via `pr-create`.
-   - Return every PR URL and note which target branch each PR uses. When the hotfix spans multiple DCs (or repos), group the URLs under a heading per DC, annotating the production and development PRs with their target branch and leaving the docs PR unannotated:
+   - Return every PR URL with its target branch. When the hotfix spans several repositories or DCs, group the URLs under a heading per repository or DC:
      ```markdown
-     ## <dc>
-     <master pr url> <<-- master
-     <develop pr url> <<-- develop
-     <docs pr url>
+     ## <repository or dc>
+     <production pr url> <<-- main
+     <development pr url> <<-- develop
+     <release pr url> <<-- release/<name>
      ```
-
-## Stop And Ask
-
-Stop and ask the user when:
-
-- Gitflow cannot be proven.
-- Production or development branch detection is ambiguous.
-- The requested hotfix branch exists but is not based on production.
-- Release branch targets are unknown.
-- Local branch naming policy conflicts with the required hotfix branch pattern, or the Jira key is unknown.
-- Any push would require history rewriting, or would go directly to a production, development, or release branch.
-- You are considering an additional worktree (see `git-worktree-safety`).
